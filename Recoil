@@ -1,0 +1,2405 @@
+-- MODRECOIL_SELF
+MODRECOIL_SELF = true
+
+--[[
+  ModRecoil - Mouse-Look Recoil Canceller
+  For use in your own private server on a public game.
+  X = unlock mouse/cursor, menu key = RightShift by default, Z = unload
+  Tabs: recoil -> blatant -> players -> settings
+
+  BLATANT > NO RECOIL is camera-only.
+  It does NOT edit game scripts, values, upvalues, functions, or connections.
+  RoSiege bundles recoil, shoot animation, muzzle flash, and bullet spawning
+  in the same firing code, so touching that code removes the visuals.
+
+  After the game updates the camera each frame, it removes every rotation
+  that was NOT caused by your mouse. Mouse look is rebuilt from
+  UserInputService:GetMouseDelta(), calibrated live for hip fire and
+  right-click ADS, so you keep full free look with zero recoil.
+
+  It remembers the last equipped Tool and re-equips it after respawn. Camera
+  cancellation is reset on spawn/equip so viewmodels such as the shotgun do
+  not get left behind by a stale camera angle.
+
+  It never changes MouseBehavior in NO RECOIL mode, so ADS/cursor stay free.
+  NO RECOIL is absolute: it removes all camera recoil and ignores the
+  sliders. ENGINE uses VERTICAL/HORIZONTAL to tune how much recoil is
+  removed: 0 = normal kick, 10 = fully removed. Both off = normal recoil.
+]]
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local ContextActionService = game:GetService("ContextActionService")
+
+local LocalPlayer = Players.LocalPlayer
+local THIS_SCRIPT = script
+
+-- True on phones/tablets (touch only). Touch laptops keep the desktop UI.
+-- If your executor reports a mouse on a phone, set FORCE_MOBILE = true.
+local FORCE_MOBILE = false
+local isMobile = FORCE_MOBILE
+	or (UserInputService.TouchEnabled and not UserInputService.MouseEnabled)
+
+local schedule = (task and task.delay) or delay
+
+local NoRecoil = false
+local MouseFree = false
+
+local menuKeyName = "RightShift"
+local fallbackMenuKeyName = "F6"
+local listeningForMenuKey = false
+local listenStartedAt = 0
+
+local EngineEnabled = false
+local Firing = false
+local lastFireEnd = 0
+local Vertical = 10
+local Horizontal = 10
+
+-- Weapon modification
+local holdBeganAt = 0
+local holdReleaseSeenAt = 0
+
+local connections = {}
+local updates = {}
+local memoryConfigs = {}
+local listConnections = {}
+
+local screenGui, cursorGui, mobileGui
+local nameBox, listFrame, listContainer, selectedLabel, autoLabel
+local autoButton, loadButton, menuKeyButton
+local recoilPage, blatantPage, settingsPage
+local tabRecoil, tabBlatant, tabSettings
+local toggleButton
+
+local refresh = function() end
+local clearList = function() end
+local refreshConfigList = function() end
+local loadConfig = function() end
+local restoreRecoilValues = function() end
+local scanAll = function() end
+local lightScan = function() end
+local updateStatus = function() end
+local applyCameraRecoilCancel = function() end
+
+local CONFIG_FOLDER = "ModRecoil_Configs"
+local AUTOLOAD_FILE = CONFIG_FOLDER .. "/autoload.txt"
+local selectedConfig = nil
+local autoLoadName = nil
+local startupLoading = true
+
+-- No Recoil state
+local recoilPatches = {}
+local patchKeys = {}
+local patchedFunctions = {}
+local hookedFunctions = {}
+local scannedSources = {}
+local scannedTables = {}
+local selfTables = {}
+local selfFunctions = {}
+
+for _, tbl in ipairs({
+	connections, updates, memoryConfigs, listConnections,
+	recoilPatches, patchKeys, patchedFunctions, hookedFunctions,
+	scannedSources, scannedTables, selfTables, selfFunctions,
+}) do
+	selfTables[tbl] = true
+end
+selfTables[selfTables] = true
+
+local lastRecoilTool = nil
+local lastLightScan = 0
+local recoilToolName = "none"
+local recoilPatchCount = 0
+local recoilStatusLabel = nil
+
+-- Respawn / equip tracking. The last real Tool is remembered and re-equipped
+-- after spawn, and camera cancellation is reset on equip so viewmodels such
+-- as the shotgun do not get left behind by a stale camera angle.
+local currentCharacter = nil
+local characterConnection = nil
+local preferredToolName = nil
+local lastEquipAt = 0
+local lastEquipRetry = 0
+local equipRetryUntil = 0
+
+local hasDebugUpvalues = type(debug) == "table"
+	and type(debug.getupvalue) == "function"
+	and type(debug.setupvalue) == "function"
+local hasDebugInfo = type(debug) == "table" and type(debug.getinfo) == "function"
+local hasHook = type(hookfunction) == "function"
+local hasGetGc = type(getgc) == "function"
+local hasGetEnv = type(getsenv) == "function"
+local hasDecompile = type(decompile) == "function"
+local hasMouseDelta = type(UserInputService.GetMouseDelta) == "function"
+
+-- Camera-layer recoil canceller state. It removes recoil from the final
+-- camera rotation while rebuilding mouse look from the real mouse delta.
+local cancelState = {
+	lastPitch = nil,
+	lastYaw = nil,
+	lastRoll = nil,
+	aiming = false,
+	sens = {
+		-- Signed radians per mouse pixel. Negative means mouse-right is
+		-- negative yaw and mouse-up is negative pitch (Roblox default).
+		hip = { yaw = -0.0022, pitch = -0.0022 },
+		ads = { yaw = -0.0014, pitch = -0.0014 },
+	},
+	active = false,
+}
+
+-- Touch-look accumulator for phones. GetMouseDelta is zero without a mouse,
+-- so the touch camera delta is fed into the same canceller instead.
+local mobileLook = {
+	touch = nil,
+	touches = {},
+	dx = 0,
+	dy = 0,
+}
+
+local function resetCameraCancel()
+	cancelState.lastPitch = nil
+	cancelState.lastYaw = nil
+	cancelState.lastRoll = nil
+	cancelState.aiming = false
+	mobileLook.dx = 0
+	mobileLook.dy = 0
+end
+
+local function track(connection)
+	connections[#connections + 1] = connection
+	return connection
+end
+
+local function make(className, properties, parent)
+	local object = Instance.new(className)
+	for key, value in pairs(properties or {}) do
+		pcall(function()
+			object[key] = value
+		end)
+	end
+	if parent then
+		pcall(function()
+			object.Parent = parent
+		end)
+	end
+	return object
+end
+
+local minimized = false
+local invisibleMinimize = false
+local fullFrameSize = UDim2.new(0, 360, 0, 560)
+local miniFrameSize = UDim2.new(0, 120, 0, 40) -- small top bar: extra left space + - and X visible
+local minimizeButton = nil
+local minimizeHitbox = nil
+local closeButtonRef = nil
+local setMinimized -- forward decl (assigned after UI is built)
+local toggleMinimize -- forward decl
+
+
+local function freeMouse()
+	pcall(function()
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		UserInputService.MouseIconEnabled = true
+		UserInputService.MouseIcon = "rbxasset://textures/ArrowCursor.png"
+	end)
+end
+
+local function releaseMouse()
+	-- Used on unload: make sure cursor is not stuck/locked to center.
+	pcall(function()
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		UserInputService.MouseIconEnabled = true
+		UserInputService.MouseIcon = "rbxasset://textures/ArrowCursor.png"
+	end)
+	local cam = workspace.CurrentCamera
+	if cam then
+		pcall(function()
+			cam.CameraType = Enum.CameraType.Custom
+		end)
+	end
+end
+
+local function lockMouse()
+	pcall(function()
+		UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+		UserInputService.MouseIconEnabled = true
+	end)
+end
+
+
+local function rememberTool(tool)
+	if not tool then return end
+	local ok, isTool = pcall(function()
+		return tool:IsA("Tool")
+	end)
+	if ok and isTool and tool.Name then
+		preferredToolName = tool.Name
+	end
+end
+
+local function getActualEquippedTool()
+	local char = LocalPlayer.Character
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	if humanoid and type(humanoid.GetEquippedTool) == "function" then
+		local ok, tool = pcall(function()
+			return humanoid:GetEquippedTool()
+		end)
+		if ok then return tool end
+	end
+	return nil
+end
+
+local function tryEquipPreferredTool()
+	if not preferredToolName then return false end
+
+	local char = LocalPlayer.Character
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+	if not humanoid or not backpack then return false end
+
+	local equipped = getActualEquippedTool()
+	if equipped then
+		local ok, name = pcall(function()
+			return equipped.Name
+		end)
+		if ok and name == preferredToolName then return true end
+	end
+
+	if char then
+		for _, object in ipairs(char:GetChildren()) do
+			local ok, isTool = pcall(function()
+				return object:IsA("Tool")
+			end)
+			if ok and isTool and object.Name == preferredToolName then
+				return true
+			end
+		end
+	end
+
+	for _, tool in ipairs(backpack:GetChildren()) do
+		local ok, isTool = pcall(function()
+			return tool:IsA("Tool")
+		end)
+		if ok and isTool and tool.Name == preferredToolName then
+			pcall(function()
+				humanoid:EquipTool(tool)
+			end)
+			lastEquipAt = os.clock()
+			resetCameraCancel()
+			lastRecoilTool = nil
+			return true
+		end
+	end
+	return false
+end
+
+local function setupCharacter(char)
+	if characterConnection then
+		pcall(function()
+			characterConnection:Disconnect()
+		end)
+		characterConnection = nil
+	end
+
+	currentCharacter = char
+	resetCameraCancel()
+	lastRecoilTool = nil
+	equipRetryUntil = os.clock() + 3
+	lastEquipRetry = 0
+
+	if not char then return end
+
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		characterConnection = track(humanoid.Equipped:Connect(function(tool)
+			rememberTool(tool)
+			lastEquipAt = os.clock()
+			resetCameraCancel()
+			lastRecoilTool = nil
+		end))
+	end
+end
+
+local function unload()
+	NoRecoil = false
+	EngineEnabled = false
+	Firing = false
+	MouseFree = false
+	listeningForMenuKey = false
+	pcall(function()
+		RunService:UnbindFromRenderStep("ModRecoil_Cancel")
+	end)
+	pcall(function()
+		ContextActionService:UnbindAction("ModRecoil_Menu")
+		ContextActionService:UnbindAction("ModRecoil_Menu_RightShift")
+		ContextActionService:UnbindAction("ModRecoil_Menu_Fallback")
+		ContextActionService:UnbindAction("ModRecoil_Unload")
+	end)
+	cancelState.active = false
+	resetCameraCancel()
+	if characterConnection then
+		pcall(function()
+			characterConnection:Disconnect()
+		end)
+		characterConnection = nil
+	end
+	preferredToolName = nil
+	equipRetryUntil = 0
+	releaseMouse()
+	restoreRecoilValues()
+
+	clearList()
+
+	for i = #connections, 1, -1 do
+		if connections[i].Connected then
+			connections[i]:Disconnect()
+		end
+		connections[i] = nil
+	end
+
+	if screenGui then screenGui:Destroy() end
+	if cursorGui then cursorGui:Destroy() end
+	if mobileGui then mobileGui:Destroy() end
+
+	for i = #updates, 1, -1 do
+		updates[i] = nil
+	end
+	for key in pairs(memoryConfigs) do
+		memoryConfigs[key] = nil
+	end
+end
+
+-- Menu / unload key handling. The menu key is stored by KeyCode name so it
+-- still works in executors where Enum.KeyCode members are missing. Both UIS
+-- and a high-priority ContextActionService action handle it, and a debounce
+-- stops one press from toggling twice.
+local lastMenuToggle = 0
+local lastUnloadPress = 0
+
+local function formatKeyName(name)
+	return tostring(name or ""):gsub("(%l)(%u)", "%1 %2"):upper()
+end
+
+local function getKeyEnum(name)
+	local ok, item = pcall(function()
+		return Enum.KeyCode[name]
+	end)
+	if ok and item then return item end
+	return nil
+end
+
+local function toggleMenu()
+	if listeningForMenuKey then return end
+	local now = os.clock()
+	if now - lastMenuToggle < 0.2 then return end
+	lastMenuToggle = now
+	if screenGui then screenGui.Enabled = not screenGui.Enabled end
+end
+
+local function requestUnload()
+	if listeningForMenuKey then return end
+	local now = os.clock()
+	if now - lastUnloadPress < 0.12 then return end
+	lastUnloadPress = now
+	unload()
+end
+
+local function bindKeyActions()
+	pcall(function()
+		ContextActionService:UnbindAction("ModRecoil_Menu")
+		ContextActionService:UnbindAction("ModRecoil_Menu_RightShift")
+		ContextActionService:UnbindAction("ModRecoil_Menu_Fallback")
+		ContextActionService:UnbindAction("ModRecoil_Unload")
+	end)
+
+	local function shouldIgnoreKey()
+		if listeningForMenuKey then return true end
+		local typing = false
+		pcall(function()
+			local focused = UserInputService:GetFocusedTextBox()
+			typing = typeof(focused) == "Instance" and focused:IsA("TextBox")
+		end)
+		return typing
+	end
+
+	-- Always bind RightShift so the menu reliably opens/closes even if a custom
+	-- menu key is misconfigured.
+	local rightShift = getKeyEnum("RightShift")
+	if rightShift then
+		pcall(function()
+			ContextActionService:BindActionAtPriority("ModRecoil_Menu_RightShift", function(_, inputState)
+				if inputState == Enum.UserInputState.Begin then
+					if shouldIgnoreKey() then
+						return Enum.ContextActionResult.Pass
+					end
+					toggleMenu()
+					return Enum.ContextActionResult.Sink
+				end
+				return Enum.ContextActionResult.Pass
+			end, false, 10000, rightShift)
+		end)
+	end
+
+	local menuKey = getKeyEnum(menuKeyName)
+	if menuKey and menuKeyName ~= "RightShift" then
+		pcall(function()
+			ContextActionService:BindActionAtPriority("ModRecoil_Menu", function(_, inputState)
+				if inputState == Enum.UserInputState.Begin then
+					if shouldIgnoreKey() then
+						return Enum.ContextActionResult.Pass
+					end
+					toggleMenu()
+					return Enum.ContextActionResult.Sink
+				end
+				return Enum.ContextActionResult.Pass
+			end, false, 10000, menuKey)
+		end)
+	end
+
+	local fallbackKey = getKeyEnum(fallbackMenuKeyName)
+	if fallbackKey and fallbackMenuKeyName ~= "RightShift" then
+		pcall(function()
+			ContextActionService:BindActionAtPriority("ModRecoil_Menu_Fallback", function(_, inputState)
+				if inputState == Enum.UserInputState.Begin then
+					if shouldIgnoreKey() then
+						return Enum.ContextActionResult.Pass
+					end
+					toggleMenu()
+					return Enum.ContextActionResult.Sink
+				end
+				return Enum.ContextActionResult.Pass
+			end, false, 10000, fallbackKey)
+		end)
+	end
+
+	local unloadKey = getKeyEnum("Z")
+	if unloadKey then
+		pcall(function()
+			ContextActionService:BindActionAtPriority("ModRecoil_Unload", function(_, inputState)
+				if inputState == Enum.UserInputState.Begin then
+					if shouldIgnoreKey() then
+						return Enum.ContextActionResult.Pass
+					end
+					requestUnload()
+					return Enum.ContextActionResult.Sink
+				end
+				return Enum.ContextActionResult.Pass
+			end, false, 10000, unloadKey)
+		end)
+	end
+end
+
+-- NO RECOIL and ENGINE share one camera canceller, but they mean different
+-- things:
+--   NO RECOIL = remove 100% of camera recoil, sliders ignored.
+--   ENGINE    = remove the amount set by the sliders (0 = none, 10 = all).
+-- When both are off the canceller is unbound, so the gun kicks normally.
+local function syncCancelBinding()
+	if NoRecoil or EngineEnabled then
+		pcall(function()
+			RunService:BindToRenderStep("ModRecoil_Cancel", 1000, applyCameraRecoilCancel)
+		end)
+		cancelState.active = true
+		mobileLook.touch = nil
+		mobileLook.dx = 0
+		mobileLook.dy = 0
+		resetCameraCancel()
+	else
+		pcall(function()
+			RunService:UnbindFromRenderStep("ModRecoil_Cancel")
+		end)
+		cancelState.active = false
+		restoreRecoilValues()
+	end
+end
+
+-- GUI parent
+local guiParent = game.CoreGui
+local coreOk = pcall(function()
+	return guiParent:GetChildren()
+end)
+if not coreOk then
+	guiParent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+pcall(function()
+	for _, child in ipairs(guiParent:GetChildren()) do
+		if child.Name == "ModeratorPanel" or child.Name == "ModeratorPanel_Cursor"
+			or child.Name == "ModRecoil" or child.Name == "ModRecoil_Cursor"
+			or child.Name == "ModRecoil_Mobile" then
+			child:Destroy()
+		end
+	end
+end)
+
+-- custom cursor
+cursorGui = make("ScreenGui", {
+	Name = "ModeratorPanel_Cursor",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Global,
+	Enabled = false,
+}, guiParent)
+
+local cursorDot = make("Frame", {
+	Size = UDim2.new(0, 18, 0, 18),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundColor3 = Color3.new(1, 1, 1),
+	BorderColor3 = Color3.new(0, 0, 0),
+	BorderSizePixel = 2,
+	ZIndex = 100,
+}, cursorGui)
+
+make("Frame", {
+	Size = UDim2.new(0, 5, 0, 5),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.5, 0),
+	BackgroundColor3 = Color3.new(0, 0, 0),
+	BorderSizePixel = 0,
+	ZIndex = 101,
+}, cursorDot)
+
+-- main GUI
+screenGui = make("ScreenGui", {
+	Name = "ModeratorPanel",
+	ResetOnSpawn = false,
+}, guiParent)
+
+local frame = make("Frame", {
+	Size = UDim2.new(0, 360, 0, 560),
+	Position = UDim2.new(0.5, -180, 0.5, -280),
+	BackgroundColor3 = Color3.fromRGB(30, 30, 30),
+	BorderColor3 = Color3.fromRGB(90, 90, 90),
+	BorderSizePixel = 2,
+	ClipsDescendants = true,
+}, screenGui)
+
+local dragHandle = make("TextButton", {
+	Name = "DragHandle",
+	Size = UDim2.new(1, -76, 0, 40),
+	Position = UDim2.new(0, 0, 0, 0),
+	BackgroundTransparency = 1,
+	Text = "",
+	AutoButtonColor = false,
+	Active = true,
+	ZIndex = 2,
+}, frame)
+
+local title = make("TextLabel", {
+	Size = UDim2.new(1, -90, 0, 40),
+	Position = UDim2.new(0, 10, 0, 0),
+	BackgroundTransparency = 1,
+	Text = "ModeratorPanel",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 20,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	ZIndex = 3,
+}, frame)
+
+minimizeButton = make("TextButton", {
+	Size = UDim2.new(0, 30, 0, 24),
+	Position = UDim2.new(1, -70, 0, 8),
+	BackgroundColor3 = Color3.fromRGB(40, 120, 40),
+	BorderColor3 = Color3.fromRGB(80, 170, 80),
+	BorderSizePixel = 1,
+	Text = "-",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 18,
+	Active = true,
+	ZIndex = 50,
+}, frame)
+
+local closeButton = make("TextButton", {
+	Name = "CloseButton",
+	Size = UDim2.new(0, 30, 0, 24),
+	Position = UDim2.new(1, -36, 0, 8),
+	BackgroundColor3 = Color3.fromRGB(120, 40, 40),
+	BorderColor3 = Color3.fromRGB(160, 70, 70),
+	BorderSizePixel = 1,
+	Text = "X",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 14,
+	Active = true,
+	ZIndex = 50,
+}, frame)
+closeButtonRef = closeButton
+
+-- Invisible clickable area used when "invisible minimize" is enabled.
+minimizeHitbox = make("TextButton", {
+	Size = UDim2.new(1, 0, 0, 40),
+	Position = UDim2.new(0, 0, 0, 0),
+	BackgroundTransparency = 1,
+	Text = "",
+	AutoButtonColor = false,
+	Visible = false,
+	Active = true,
+	ZIndex = 5,
+}, frame)
+
+local closeDebounce = 0
+local function closeMenuClick()
+	local now = os.clock()
+	if now - closeDebounce < 0.3 then return end
+	closeDebounce = now
+	-- X hides the whole menu (same as toggle). Use minimize (-) to collapse.
+	toggleMenu()
+end
+track(closeButton.MouseButton1Click:Connect(closeMenuClick))
+pcall(function() track(closeButton.Activated:Connect(closeMenuClick)) end)
+
+local minimizeDebounce = 0
+local minimizeClickLock = 0
+local function minimizeClick()
+	local now = os.clock()
+	if now - minimizeClickLock < 0.15 then return end
+	minimizeClickLock = now
+	if type(toggleMinimize) == "function" then
+		toggleMinimize()
+	else
+		-- Fallback if function assignment order changes.
+		minimized = not minimized
+		if minimized then
+			frame.Size = miniFrameSize
+		else
+			frame.Size = fullFrameSize
+		end
+		if minimizeButton then minimizeButton.Text = minimized and "+" or "-" end
+	end
+end
+track(minimizeButton.MouseButton1Click:Connect(minimizeClick))
+pcall(function() track(minimizeButton.Activated:Connect(minimizeClick)) end)
+track(minimizeButton.MouseButton1Down:Connect(minimizeClick))
+track(minimizeButton.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		minimizeClick()
+	end
+end))
+track(minimizeHitbox.MouseButton1Click:Connect(minimizeClick))
+pcall(function() track(minimizeHitbox.Activated:Connect(minimizeClick)) end)
+track(minimizeHitbox.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		minimizeClick()
+	end
+end))
+
+-- tabs
+local tabW = 106
+local tabY = 48
+local tabX = { 10, 124, 238 }
+
+tabRecoil = make("TextButton", {
+	Size = UDim2.new(0, tabW, 0, 28),
+	Position = UDim2.new(0, tabX[1], 0, tabY),
+	BackgroundColor3 = Color3.fromRGB(70, 70, 70),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "recoil",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 10,
+}, frame)
+
+tabBlatant = make("TextButton", {
+	Size = UDim2.new(0, tabW, 0, 28),
+	Position = UDim2.new(0, tabX[2], 0, tabY),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "blatant",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 10,
+}, frame)
+
+tabSettings = make("TextButton", {
+	Size = UDim2.new(0, tabW, 0, 28),
+	Position = UDim2.new(0, tabX[3], 0, tabY),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "settings",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 10,
+}, frame)
+
+recoilPage = make("Frame", {
+	Size = UDim2.new(1, -20, 1, -94),
+	Position = UDim2.new(0, 10, 0, 86),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+}, frame)
+
+blatantPage = make("Frame", {
+	Size = UDim2.new(1, -20, 1, -94),
+	Position = UDim2.new(0, 10, 0, 86),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	Visible = false,
+}, frame)
+
+settingsPage = make("Frame", {
+	Size = UDim2.new(1, -20, 1, -94),
+	Position = UDim2.new(0, 10, 0, 86),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	Visible = false,
+}, frame)
+
+local activeTab = 1
+local savedFramePos = nil
+local savedFrameSize = nil
+
+setMinimized = function(state)
+	minimized = state == true
+	local hideBody = minimized
+
+	-- Shrink frame to a small top bar showing only the -/+ and X buttons.
+	-- Keep the same top-left position (buttons are anchored to the right).
+	if minimized then
+		frame.Size = miniFrameSize
+	else
+		frame.Size = fullFrameSize
+	end
+	frame.ClipsDescendants = true
+
+	-- Hide body content when minimized.
+	if title then title.Visible = not hideBody end
+	if dragHandle then dragHandle.Visible = not (minimized and invisibleMinimize) end
+	if tabRecoil then tabRecoil.Visible = not hideBody end
+	if tabBlatant then tabBlatant.Visible = not hideBody end
+	if tabSettings then tabSettings.Visible = not hideBody end
+	if recoilPage then recoilPage.Visible = (not hideBody) and activeTab == 1 end
+	if blatantPage then blatantPage.Visible = (not hideBody) and activeTab == 2 end
+	if settingsPage then settingsPage.Visible = (not hideBody) and activeTab == 3 end
+
+	-- Minimized: show only + and X in the small top bar.
+	local invisible = minimized and invisibleMinimize
+	if minimizeButton then
+		minimizeButton.Text = minimized and "+" or "-"
+		minimizeButton.Visible = not invisible
+		minimizeButton.Active = true
+		minimizeButton.ZIndex = 20
+	end
+	if closeButtonRef then
+		closeButtonRef.Visible = not invisible
+		closeButtonRef.Active = true
+		closeButtonRef.ZIndex = 20
+	end
+	if minimizeHitbox then
+		minimizeHitbox.Visible = invisible
+		minimizeHitbox.Active = invisible
+		minimizeHitbox.Size = UDim2.new(1, 0, 1, 0)
+		minimizeHitbox.ZIndex = 30
+	end
+
+	frame.BackgroundTransparency = invisible and 1 or 0
+	frame.BorderSizePixel = invisible and 0 or 2
+end
+
+toggleMinimize = function()
+	setMinimized(not minimized)
+end
+
+local function showTab(index)
+	activeTab = index
+	recoilPage.Visible = (not minimized) and index == 1
+	blatantPage.Visible = (not minimized) and index == 2
+	settingsPage.Visible = (not minimized) and index == 3
+	tabRecoil.BackgroundColor3 = index == 1
+		and Color3.fromRGB(70, 70, 70) or Color3.fromRGB(45, 45, 45)
+	tabBlatant.BackgroundColor3 = index == 2
+		and Color3.fromRGB(70, 70, 70) or Color3.fromRGB(45, 45, 45)
+	tabSettings.BackgroundColor3 = index == 3
+		and Color3.fromRGB(70, 70, 70) or Color3.fromRGB(45, 45, 45)
+end
+
+track(tabRecoil.MouseButton1Click:Connect(function()
+	showTab(1)
+end))
+
+track(tabBlatant.MouseButton1Click:Connect(function()
+	showTab(2)
+end))
+
+track(tabSettings.MouseButton1Click:Connect(function()
+	showTab(3)
+end))
+
+-- recoil tab
+toggleButton = make("TextButton", {
+	Size = UDim2.new(1, 0, 0, 30),
+	Position = UDim2.new(0, 0, 0, 10),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "ENGINE: OFF",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 13,
+}, recoilPage)
+
+track(toggleButton.MouseButton1Click:Connect(function()
+	EngineEnabled = not EngineEnabled
+	syncCancelBinding()
+	refresh()
+end))
+
+local function addStepper(y, text, getter, setter)
+	make("TextLabel", {
+		Size = UDim2.new(0, 100, 0, 24),
+		Position = UDim2.new(0, 0, 0, y),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, recoilPage)
+
+	local minus = make("TextButton", {
+		Size = UDim2.new(0, 28, 0, 24),
+		Position = UDim2.new(0, 110, 0, y),
+		BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+		BorderColor3 = Color3.fromRGB(100, 100, 100),
+		BorderSizePixel = 1,
+		Text = "-",
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = 16,
+	}, recoilPage)
+
+	local valueLabel = make("TextLabel", {
+		Size = UDim2.new(0, 44, 0, 24),
+		Position = UDim2.new(0, 142, 0, y),
+		BackgroundTransparency = 1,
+		Text = "10.0",
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = 13,
+	}, recoilPage)
+
+	local plus = make("TextButton", {
+		Size = UDim2.new(0, 28, 0, 24),
+		Position = UDim2.new(0, 190, 0, y),
+		BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+		BorderColor3 = Color3.fromRGB(100, 100, 100),
+		BorderSizePixel = 1,
+		Text = "+",
+		TextColor3 = Color3.new(1, 1, 1),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = 16,
+	}, recoilPage)
+
+	local function adjust(amount)
+		local value = math.floor((getter() + amount) * 10 + 0.5) / 10
+		setter(math.clamp(value, 0, 10))
+		refresh()
+	end
+
+	track(minus.MouseButton1Click:Connect(function()
+		adjust(-0.1)
+	end))
+
+	track(plus.MouseButton1Click:Connect(function()
+		adjust(0.1)
+	end))
+
+	updates[#updates + 1] = function()
+		valueLabel.Text = string.format("%.1f", getter())
+	end
+end
+
+addStepper(56, "VERTICAL", function() return Vertical end, function(value) Vertical = value end)
+addStepper(96, "HORIZONTAL", function() return Horizontal end, function(value) Horizontal = value end)
+
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 18),
+	Position = UDim2.new(0, 0, 0, 140),
+	BackgroundTransparency = 1,
+	Text = "ENGINE: raise the sliders to remove more recoil (10 = none).",
+	TextColor3 = Color3.fromRGB(180, 180, 180),
+	Font = Enum.Font.SourceSans,
+	TextSize = 11,
+}, recoilPage)
+
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 62),
+	Position = UDim2.new(0, 0, 0, 166),
+	BackgroundTransparency = 1,
+	Text = "NO RECOIL = absolutely no recoil (sliders ignored), free look hip or ADS.\nENGINE = sliders set recoil removed: 0 = normal kick, 10 = fully removed.\nBoth off = gun recoil is normal. Camera-only; game code untouched.",
+	TextColor3 = Color3.fromRGB(170, 170, 170),
+	Font = Enum.Font.SourceSans,
+	TextSize = 10,
+	TextWrapped = true,
+}, recoilPage)
+
+-- blatant tab
+noRecoilButton = make("TextButton", {
+	Size = UDim2.new(1, 0, 0, 30),
+	Position = UDim2.new(0, 0, 0, 10),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "NO RECOIL: OFF",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 13,
+}, blatantPage)
+
+track(noRecoilButton.MouseButton1Click:Connect(function()
+	NoRecoil = not NoRecoil
+	syncCancelBinding()
+	if NoRecoil then pcall(scanAll) end
+	refresh()
+end))
+
+recoilStatusLabel = make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 36),
+	Position = UDim2.new(0, 0, 0, 48),
+	BackgroundTransparency = 1,
+	Text = "NO RECOIL: OFF | mouse/ADS untouched",
+	TextColor3 = Color3.fromRGB(150, 200, 255),
+	Font = Enum.Font.SourceSans,
+	TextSize = 9,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+}, blatantPage)
+
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 130),
+	Position = UDim2.new(0, 0, 0, 92),
+	BackgroundTransparency = 1,
+	Text = "Camera-only: after the game updates the camera each frame, it removes every rotation not caused by your mouse.\n\n"
+		.. "Mouse look is rebuilt from real mouse delta, calibrated for hip and ADS, so free look and right-click aim stay untouched. Rescans on gun switch / retoggle.\n\n"
+		.. "Game scripts, values, bullets, muzzle flash, and animations are never touched. Last gun is re-equipped on respawn; camera resets on equip so the shotgun stays visible. No rescan button needed.",
+	TextColor3 = Color3.fromRGB(180, 180, 180),
+	Font = Enum.Font.SourceSans,
+	TextSize = 10,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+}, blatantPage)
+
+-- settings tab: configs
+make("TextLabel", {
+	Size = UDim2.new(0, 100, 0, 18),
+	Position = UDim2.new(0, 0, 0, 10),
+	BackgroundTransparency = 1,
+	Text = "CONFIGS",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, settingsPage)
+
+nameBox = make("TextBox", {
+	Size = UDim2.new(0, 230, 0, 26),
+	Position = UDim2.new(0, 0, 0, 30),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "",
+	PlaceholderColor3 = Color3.fromRGB(170, 170, 170),
+	PlaceholderText = "config name",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSans,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, settingsPage)
+
+local saveButton = make("TextButton", {
+	Size = UDim2.new(0, 100, 0, 26),
+	Position = UDim2.new(0, 240, 0, 30),
+	BackgroundColor3 = Color3.fromRGB(60, 60, 60),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "SAVE",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 11,
+}, settingsPage)
+
+listFrame = make("ScrollingFrame", {
+	Size = UDim2.new(0, 340, 0, 130),
+	Position = UDim2.new(0, 0, 0, 66),
+	BackgroundColor3 = Color3.fromRGB(20, 20, 20),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	CanvasSize = UDim2.new(0, 0, 0, 130),
+	ScrollBarThickness = 4,
+}, settingsPage)
+
+listContainer = make("Frame", {
+	Size = UDim2.new(1, 0, 0, 130),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+}, listFrame)
+
+local deleteButton = make("TextButton", {
+	Size = UDim2.new(0, 160, 0, 28),
+	Position = UDim2.new(0, 0, 0, 204),
+	BackgroundColor3 = Color3.fromRGB(100, 35, 35),
+	BorderColor3 = Color3.fromRGB(140, 60, 60),
+	BorderSizePixel = 1,
+	Text = "DELETE SELECTED",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 10,
+}, settingsPage)
+
+autoButton = make("TextButton", {
+	Size = UDim2.new(0, 160, 0, 28),
+	Position = UDim2.new(0, 180, 0, 204),
+	BackgroundColor3 = Color3.fromRGB(60, 60, 60),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "SET AUTO LOAD",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 10,
+}, settingsPage)
+
+local clearAutoButton = make("TextButton", {
+	Size = UDim2.new(0, 160, 0, 28),
+	Position = UDim2.new(0, 0, 0, 238),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "CLEAR AUTO LOAD",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 10,
+}, settingsPage)
+
+local refreshButton = make("TextButton", {
+	Size = UDim2.new(0, 160, 0, 28),
+	Position = UDim2.new(0, 180, 0, 238),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "REFRESH LIST",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 10,
+}, settingsPage)
+
+loadButton = make("TextButton", {
+	Size = UDim2.new(0, 340, 0, 28),
+	Position = UDim2.new(0, 0, 0, 272),
+	BackgroundColor3 = Color3.fromRGB(50, 90, 50),
+	BorderColor3 = Color3.fromRGB(80, 130, 80),
+	BorderSizePixel = 1,
+	Text = "LOAD SELECTED",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 11,
+}, settingsPage)
+
+selectedLabel = make("TextLabel", {
+	Size = UDim2.new(0, 340, 0, 16),
+	Position = UDim2.new(0, 0, 0, 304),
+	BackgroundTransparency = 1,
+	Text = "Selected: none",
+	TextColor3 = Color3.fromRGB(180, 180, 180),
+	Font = Enum.Font.SourceSans,
+	TextSize = 10,
+}, settingsPage)
+
+autoLabel = make("TextLabel", {
+	Size = UDim2.new(0, 340, 0, 16),
+	Position = UDim2.new(0, 0, 0, 324),
+	BackgroundTransparency = 1,
+	Text = "Auto load: none",
+	TextColor3 = Color3.fromRGB(180, 180, 180),
+	Font = Enum.Font.SourceSans,
+	TextSize = 10,
+}, settingsPage)
+
+menuKeyButton = make("TextButton", {
+	Size = UDim2.new(0, 340, 0, 28),
+	Position = UDim2.new(0, 0, 0, 356),
+	BackgroundColor3 = Color3.fromRGB(60, 60, 60),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "MENU KEY: RIGHT SHIFT",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 11,
+}, settingsPage)
+
+local invisibleMinimizeButton = make("TextButton", {
+	Size = UDim2.new(0, 340, 0, 28),
+	Position = UDim2.new(0, 0, 0, 388),
+	BackgroundColor3 = Color3.fromRGB(45, 45, 45),
+	BorderColor3 = Color3.fromRGB(100, 100, 100),
+	BorderSizePixel = 1,
+	Text = "INVISIBLE MINIMIZE: OFF",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 11,
+}, settingsPage)
+
+local minimizeUIButton = make("TextButton", {
+	Size = UDim2.new(0, 340, 0, 28),
+	Position = UDim2.new(0, 0, 0, 420),
+	BackgroundColor3 = Color3.fromRGB(40, 100, 40),
+	BorderColor3 = Color3.fromRGB(80, 150, 80),
+	BorderSizePixel = 1,
+	Text = "MINIMIZE UI (- / +)",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 11,
+}, settingsPage)
+
+local unloadButton = make("TextButton", {
+	Size = UDim2.new(0, 340, 0, 28),
+	Position = UDim2.new(0, 0, 0, 452),
+	BackgroundColor3 = Color3.fromRGB(100, 35, 35),
+	BorderColor3 = Color3.fromRGB(140, 60, 60),
+	BorderSizePixel = 1,
+	Text = "UNLOAD SCRIPT",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 11,
+}, settingsPage)
+
+local unloadDebounce = 0
+local function unloadClick()
+	local now = os.clock()
+	if now - unloadDebounce < 0.15 then return end
+	unloadDebounce = now
+	requestUnload()
+end
+track(unloadButton.MouseButton1Click:Connect(unloadClick))
+pcall(function() track(unloadButton.Activated:Connect(unloadClick)) end)
+track(unloadButton.MouseButton1Down:Connect(unloadClick))
+
+track(invisibleMinimizeButton.MouseButton1Click:Connect(function()
+	invisibleMinimize = not invisibleMinimize
+	invisibleMinimizeButton.Text = "INVISIBLE MINIMIZE: " .. (invisibleMinimize and "ON" or "OFF")
+	invisibleMinimizeButton.BackgroundColor3 = invisibleMinimize and Color3.fromRGB(60, 90, 60) or Color3.fromRGB(45, 45, 45)
+	setMinimized(minimized)
+end))
+
+track(minimizeUIButton.MouseButton1Click:Connect(function()
+	minimizeClick()
+end))
+pcall(function() track(minimizeUIButton.Activated:Connect(function() minimizeClick() end)) end)
+
+-- Menu-key capture.
+--
+-- The capture gets its OWN InputBegan connection that exists only while the
+-- prompt is open. That way the normal game-input handler can never swallow
+-- the key, and the mouse click that opened the prompt can never be saved as
+-- a bind. Every real keyboard key is accepted: letters, numbers, F-keys and
+-- modifiers.
+local menuKeyCapture = nil
+local captureStartedAt = 0
+
+local function stopMenuKeyCapture()
+	listeningForMenuKey = false
+	if menuKeyCapture then
+		pcall(function()
+			menuKeyCapture:Disconnect()
+		end)
+		menuKeyCapture = nil
+	end
+	refresh()
+end
+
+local function startMenuKeyCapture()
+	-- Mobile has no keyboard, so the AL button is the menu there.
+	if isMobile then
+		menuKeyButton.Text = "MENU: TAP THE AL BUTTON"
+		menuKeyButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+		if schedule then
+			schedule(2, function()
+				if not listeningForMenuKey then refresh() end
+			end)
+		end
+		return
+	end
+
+	if listeningForMenuKey then
+		stopMenuKeyCapture()
+	end
+
+	listeningForMenuKey = true
+	captureStartedAt = os.clock()
+	menuKeyButton.Text = "PRESS ANY KEY... (ESC CANCEL)"
+	menuKeyButton.BackgroundColor3 = Color3.fromRGB(120, 90, 40)
+	print("[ModRecoil] Listening for menu key...")
+
+	if menuKeyCapture then
+		pcall(function()
+			menuKeyCapture:Disconnect()
+		end)
+		menuKeyCapture = nil
+	end
+
+	menuKeyCapture = UserInputService.InputBegan:Connect(function(input)
+		if not listeningForMenuKey then return end
+
+		-- Ignore mouse/touch so the click that started this prompt is never
+		-- interpreted as a keybind.
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.MouseButton2
+			or input.UserInputType == Enum.UserInputType.MouseButton3
+			or input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.MouseWheel
+			or input.UserInputType == Enum.UserInputType.Touch then
+			return
+		end
+
+		local key = input.KeyCode
+		if not key then return end
+
+		local keyName = ""
+		pcall(function()
+			keyName = tostring(key.Name or "")
+		end)
+		if keyName == "" or keyName == "Unknown" then return end
+
+		-- Escape cancels instead of being saved.
+		if key == Enum.KeyCode.Escape or keyName == "Escape" then
+			print("[ModRecoil] Menu key capture cancelled")
+			stopMenuKeyCapture()
+			return
+		end
+
+		menuKeyName = keyName
+		bindKeyActions()
+		stopMenuKeyCapture()
+		print("[ModRecoil] Menu key set to " .. tostring(menuKeyName))
+	end)
+
+	connections[#connections + 1] = menuKeyCapture
+
+	-- Safety timeout so the prompt never stays stuck forever.
+	if schedule then
+		schedule(9, function()
+			if listeningForMenuKey and os.clock() - captureStartedAt >= 8.5 then
+				print("[ModRecoil] Menu key capture timed out")
+				stopMenuKeyCapture()
+			end
+		end)
+	end
+end
+
+track(menuKeyButton.MouseButton1Click:Connect(startMenuKeyCapture))
+
+make("TextLabel", {
+	Size = UDim2.new(0, 340, 0, 18),
+	Position = UDim2.new(0, 0, 0, 394),
+	BackgroundTransparency = 1,
+	Text = "KEYBINDS / INFO",
+	TextColor3 = Color3.new(1, 1, 1),
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 12,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, settingsPage)
+
+local infoLines
+if isMobile then
+	infoLines = {
+		"AL CIRCLE  -  tap to open/close; drag it anywhere",
+		"NO RECOIL  -  camera-only; touch look stays free",
+		"ENGINE  -  sliders set how much recoil is removed",
+		"CONFIGS  -  save / load / auto-load on join",
+		"RESPAWN  -  re-equips your last gun",
+		"NO KEYBOARD NEEDED  -  every tab works by touch",
+	}
+else
+	infoLines = {
+		"MENU KEY  -  click button above; F6 always opens",
+		"X  -  unlock mouse + custom cursor",
+		"Z  -  unload script (works in textbox)",
+		"LMB  -  fire normally; NO RECOIL/ENGINE cancel camera kick",
+		"NO RECOIL  -  camera-only; bullets/animations untouched",
+		"RESPAWN  -  re-equips your last gun",
+		"EQUIP  -  camera resets so shotgun stays visible",
+		"VERTICAL / HORIZONTAL  -  ENGINE: 0 = none, 10 = all recoil removed",
+	}
+end
+
+for index, text in ipairs(infoLines) do
+	make("TextLabel", {
+		Size = UDim2.new(0, 340, 0, 18),
+		Position = UDim2.new(0, 0, 0, 416 + (index - 1) * 18),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = Color3.fromRGB(180, 180, 180),
+		Font = Enum.Font.SourceSans,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, settingsPage)
+end
+
+
+
+-- config system
+
+local function configPath(name)
+	return CONFIG_FOLDER .. "/" .. name .. ".json"
+end
+
+local function sanitize(name)
+	name = tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	name = name:gsub("[\\/:*?\"<>|]", "")
+	return name
+end
+
+local function ensureConfigFolder()
+	if not (isfolder and makefolder) then return end
+	local ok, exists = pcall(isfolder, CONFIG_FOLDER)
+	if ok and exists then return end
+	pcall(makefolder, CONFIG_FOLDER)
+end
+
+local function canWriteFiles()
+	return type(writefile) == "function"
+end
+
+local function canReadFiles()
+	return type(readfile) == "function"
+end
+
+local function canListFiles()
+	return type(listfiles) == "function"
+end
+
+local function canDeleteFiles()
+	return type(delfile) == "function" or type(isfile) == "function"
+end
+
+local function setStatus(msg)
+	if selectedLabel then
+		-- keep selected label as selection; status shown briefly via autoLabel suffix is noisy.
+	end
+	print("[ModRecoil] " .. tostring(msg))
+end
+
+local function clampNumber(value, minValue, maxValue, fallback)
+	local number = tonumber(value)
+	if number == nil then return fallback end
+	return math.clamp(number, minValue, maxValue)
+end
+
+local function isRecoilName(name)
+	if type(name) ~= "string" then return false end
+	local n = name:lower()
+	if n:find("modrecoil", 1, true) then return false end
+	return n:find("recoil", 1, true) ~= nil
+		or n:find("kick", 1, true) ~= nil
+		or n:find("shake", 1, true) ~= nil
+		or n:find("punch", 1, true) ~= nil
+end
+
+local function isAxisName(name)
+	if type(name) ~= "string" then return false end
+	local n = name:lower()
+	return n == "x" or n == "y" or n == "z"
+		or n == "pitch" or n == "yaw" or n == "roll"
+		or n == "amount" or n == "value" or n == "power"
+		or n == "strength" or n == "force"
+		or n == "vertical" or n == "horizontal"
+		or n == "multiplier"
+end
+
+local function zeroForRecoil(value)
+	if type(value) == "number" then return 0 end
+	if type(value) == "boolean" then return false end
+	local kind = typeof and typeof(value) or type(value)
+	if kind == "Vector3" then return Vector3.zero end
+	if kind == "Vector2" then return Vector2.zero end
+	if kind == "CFrame" then return CFrame.identity end
+	if kind == "UDim2" then return UDim2.new() end
+	return nil
+end
+
+local function objectKey(object, suffix)
+	local ok, fullName = pcall(function() return object:GetFullName() end)
+	if ok then return fullName .. suffix end
+	return tostring(object) .. suffix
+end
+
+local function tableKey(tbl, key)
+	return tostring(tbl) .. ":" .. tostring(key)
+end
+
+local function isSelfFunction(fn)
+	if type(fn) ~= "function" then return false end
+	if selfFunctions[fn] then return true end
+	if type(getfenv) == "function" then
+		local ok, env = pcall(getfenv, fn)
+		if ok and type(env) == "table" and env.MODRECOIL_SELF == true then
+			return true
+		end
+	end
+	if hasDebugInfo then
+		local ok, info = pcall(debug.getinfo, fn)
+		if ok and type(info) == "table" then
+			local source = tostring(info.source or "") .. " " .. tostring(info.short_src or "")
+			if source:find("MODRECOIL_SELF", 1, true) or source:find("ModRecoil", 1, true) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function isRecoilFunction(fn)
+	if type(fn) ~= "function" then return false end
+	if isSelfFunction(fn) then return false end
+	if hasDebugInfo then
+		local ok, info = pcall(debug.getinfo, fn)
+		if ok and type(info) == "table" then
+			local source = tostring(info.source or "") .. " " .. tostring(info.short_src or "")
+			local lower = source:lower()
+			if lower:find("recoil", 1, true) or lower:find("kick", 1, true) or lower:find("shake", 1, true) or lower:find("punch", 1, true) then
+				return true
+			end
+		end
+	end
+	if hasDebugUpvalues then
+		local index = 1
+		while true do
+			local ok, name = pcall(debug.getupvalue, fn, index)
+			if not ok or name == nil then break end
+			if isRecoilName(name) then return true end
+			index = index + 1
+		end
+	end
+	return false
+end
+
+local function safeSetField(tbl, key, oldValue, patchKey)
+	if patchKeys[patchKey] then return false end
+	local zero = zeroForRecoil(oldValue)
+	if zero == nil then return false end
+	patchKeys[patchKey] = true
+	recoilPatches[#recoilPatches + 1] = { kind = "field", tbl = tbl, key = key, old = oldValue }
+	local ok = pcall(function() tbl[key] = zero end)
+	if not ok then
+		recoilPatches[#recoilPatches] = nil
+		patchKeys[patchKey] = nil
+		return false
+	end
+	return true
+end
+
+local patchRecoilTable
+
+local function neutralizeFunction(fn, force)
+	if type(fn) ~= "function" then return false end
+	if isSelfFunction(fn) then return false end
+	if not force and not isRecoilFunction(fn) then return false end
+	if patchedFunctions[fn] or hookedFunctions[fn] then return false end
+	patchedFunctions[fn] = true
+	local changed = false
+	if hasDebugUpvalues then
+		local index = 1
+		while true do
+			local ok, name, value = pcall(debug.getupvalue, fn, index)
+			if not ok or name == nil then break end
+			if isRecoilName(name) then
+				local zero = zeroForRecoil(value)
+				if zero ~= nil then
+					local okSet = pcall(function() debug.setupvalue(fn, index, zero) end)
+					if okSet then
+						recoilPatches[#recoilPatches + 1] = { kind = "upvalue", fn = fn, index = index, old = value }
+						changed = true
+					end
+				elseif type(value) == "table" and not selfTables[value] then
+					if patchRecoilTable(value, 1, {}, true) then changed = true end
+				end
+			end
+			index = index + 1
+		end
+	end
+	return changed
+end
+
+local function patchFunctionUpvaluesOnly(fn)
+	if type(fn) ~= "function" then return false end
+	if isSelfFunction(fn) then return false end
+	if patchedFunctions[fn] then return false end
+	patchedFunctions[fn] = true
+	if not hasDebugUpvalues then return false end
+	local changed = false
+	local index = 1
+	while true do
+		local ok, name, value = pcall(debug.getupvalue, fn, index)
+		if not ok or name == nil then break end
+		if isRecoilName(name) then
+			local zero = zeroForRecoil(value)
+			if zero ~= nil then
+				local okSet = pcall(function() debug.setupvalue(fn, index, zero) end)
+				if okSet then
+					recoilPatches[#recoilPatches + 1] = { kind = "upvalue", fn = fn, index = index, old = value }
+					changed = true
+				end
+			elseif type(value) == "table" and not selfTables[value] then
+				if patchRecoilTable(value, 1, {}, true) then changed = true end
+			end
+		end
+		index = index + 1
+	end
+	return changed
+end
+
+patchRecoilTable = function(tbl, depth, visited, force)
+	if type(tbl) ~= "table" or selfTables[tbl] then return false end
+	if visited[tbl] then return false end
+	visited[tbl] = true
+	if not force and scannedTables[tbl] then return false end
+	scannedTables[tbl] = true
+	if depth > 3 then return false end
+	local changed = false
+	local seen = 0
+	for key, value in pairs(tbl) do
+		seen = seen + 1
+		if seen > 250 then break end
+		if type(key) == "string" and isRecoilName(key) then
+			if type(value) == "table" then
+				if patchRecoilTable(value, depth + 1, visited, force) then changed = true end
+			elseif type(value) == "function" then
+				if neutralizeFunction(value, true) then changed = true end
+			elseif safeSetField(tbl, key, value, tableKey(tbl, key)) then
+				changed = true
+			end
+		elseif depth > 0 and type(key) == "string" and isAxisName(key) then
+			if safeSetField(tbl, key, value, tableKey(tbl, key)) then changed = true end
+		elseif type(value) == "function" and depth > 0 then
+			if neutralizeFunction(value, false) then changed = true end
+		elseif type(value) == "table" and depth < 2 and not selfTables[value] then
+			if patchRecoilTable(value, depth + 1, visited, force) then changed = true end
+		end
+	end
+	return changed
+end
+
+local function getEquippedRecoilTool()
+	local char = LocalPlayer.Character
+	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
+	if humanoid and type(humanoid.GetEquippedTool) == "function" then
+		local ok, tool = pcall(function() return humanoid:GetEquippedTool() end)
+		if ok and tool then return tool end
+	end
+	if char then
+		for _, object in ipairs(char:GetChildren()) do
+			if object:IsA("Tool") then return object end
+		end
+	end
+	return nil
+end
+
+local function wrapAngle(angle)
+	while angle > math.pi do angle = angle - math.pi * 2 end
+	while angle < -math.pi do angle = angle + math.pi * 2 end
+	return angle
+end
+
+applyCameraRecoilCancel = function()
+	if (not NoRecoil and not EngineEnabled) or MouseFree then return end
+	if not isMobile and not hasMouseDelta then return end
+	if os.clock() - lastEquipAt < 0.15 then
+		resetCameraCancel()
+		return
+	end
+	local camera = workspace.CurrentCamera
+	if not camera then return end
+	local aiming = false
+	pcall(function() aiming = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) end)
+	local mode = aiming and "ads" or "hip"
+	local sens = cancelState.sens[mode]
+	local mouseX, mouseY = 0, 0
+	pcall(function()
+		local delta = UserInputService:GetMouseDelta()
+		mouseX = delta.X
+		mouseY = delta.Y
+	end)
+	local cframe = camera.CFrame
+	local pitch, yaw, roll = cframe:ToEulerAnglesYXZ()
+	local position = cframe.Position
+	if cancelState.lastPitch == nil or aiming ~= cancelState.aiming then
+		cancelState.lastPitch = pitch
+		cancelState.lastYaw = yaw
+		cancelState.lastRoll = roll
+		cancelState.aiming = aiming
+		return
+	end
+	local pitchChange = wrapAngle(pitch - cancelState.lastPitch)
+	local yawChange = wrapAngle(yaw - cancelState.lastYaw)
+	if not Firing and os.clock() - lastFireEnd > 0.25 then
+		if math.abs(mouseX) > 1 then
+			local ratio = yawChange / mouseX
+			if math.abs(ratio) > 0.0002 and math.abs(ratio) < 0.02 then sens.yaw = sens.yaw * 0.96 + ratio * 0.04 end
+		end
+		if math.abs(mouseY) > 1 then
+			local ratio = pitchChange / mouseY
+			if math.abs(ratio) > 0.0002 and math.abs(ratio) < 0.02 then sens.pitch = sens.pitch * 0.96 + ratio * 0.04 end
+		end
+	end
+	local keepV, keepH
+	if NoRecoil then keepV, keepH = 0, 0 else
+		keepV = 1 - math.clamp(Vertical, 0, 10) / 10
+		keepH = 1 - math.clamp(Horizontal, 0, 10) / 10
+	end
+	if keepV >= 1 and keepH >= 1 then
+		cancelState.lastPitch = pitch
+		cancelState.lastYaw = yaw
+		cancelState.lastRoll = roll
+		return
+	end
+	local recoilPitch = wrapAngle(pitchChange - mouseY * sens.pitch)
+	local recoilYaw = wrapAngle(yawChange - mouseX * sens.yaw)
+	local newYaw = cancelState.lastYaw + mouseX * sens.yaw + recoilYaw * keepH
+	local newPitch = cancelState.lastPitch + mouseY * sens.pitch + recoilPitch * keepV
+	newPitch = math.clamp(newPitch, -math.pi / 2 + 0.01, math.pi / 2 - 0.01)
+	camera.CFrame = CFrame.fromEulerAnglesYXZ(newPitch, newYaw, roll) + position
+	cancelState.lastPitch = newPitch
+	cancelState.lastYaw = newYaw
+	cancelState.lastRoll = roll
+end
+
+updateStatus = function()
+	if not recoilStatusLabel then return end
+	if NoRecoil then
+		recoilStatusLabel.Text = "NO RECOIL: ON (absolute) | " .. recoilToolName .. " | camera-only | free look hip + ADS" .. (hasMouseDelta and "" or " | camera API missing")
+	else
+		recoilStatusLabel.Text = "NO RECOIL: OFF | mouse/ADS untouched"
+	end
+end
+
+restoreRecoilValues = function()
+	resetCameraCancel()
+	for i = #recoilPatches, 1, -1 do
+		local patch = recoilPatches[i]
+		if patch.kind == "field" and patch.tbl then
+			pcall(function() patch.tbl[patch.key] = patch.old end)
+		elseif patch.kind == "property" and patch.object then
+			pcall(function() patch.object[patch.prop] = patch.old end)
+		elseif patch.kind == "attribute" and patch.object then
+			pcall(function() patch.object:SetAttribute(patch.attr, patch.old) end)
+		elseif patch.kind == "script" and patch.object then
+			pcall(function() patch.object[patch.prop] = patch.old end)
+		elseif patch.kind == "upvalue" and patch.fn and hasDebugUpvalues then
+			pcall(function() debug.setupvalue(patch.fn, patch.index, patch.old) end)
+		elseif patch.kind == "hook" and hasHook then
+			pcall(function() hookfunction(patch.replacement, patch.original) end)
+		elseif patch.kind == "connection" and patch.connection and type(patch.connection.Enable) == "function" then
+			pcall(function() patch.connection:Enable() end)
+		end
+		recoilPatches[i] = nil
+	end
+	for key in pairs(patchKeys) do patchKeys[key] = nil end
+	for fn in pairs(patchedFunctions) do patchedFunctions[fn] = nil end
+	for fn in pairs(hookedFunctions) do hookedFunctions[fn] = nil end
+	for object in pairs(scannedSources) do scannedSources[object] = nil end
+	for tbl in pairs(scannedTables) do scannedTables[tbl] = nil end
+	lastRecoilTool = nil
+	lastLightScan = 0
+	recoilToolName = "none"
+	recoilPatchCount = 0
+	updateStatus()
+end
+
+scanAll = function()
+	local tool = getEquippedRecoilTool()
+	restoreRecoilValues()
+	lastRecoilTool = tool
+	recoilToolName = tool and tool.Name or "none"
+	recoilPatchCount = 0
+	lastLightScan = os.clock()
+	updateStatus()
+end
+
+lightScan = function()
+	if not NoRecoil then return end
+	lastLightScan = os.clock()
+end
+
+local function saveConfig(name)
+	name = sanitize(name)
+	if name == "" then return false, "Config name is empty" end
+	local data = {
+		v = Vertical,
+		h = Horizontal,
+		eng = EngineEnabled,
+		nr = NoRecoil,
+		mk = menuKeyName,
+	}
+	local okEncode, encoded = pcall(function()
+		return HttpService:JSONEncode(data)
+	end)
+	if not okEncode or type(encoded) ~= "string" then
+		return false, "JSON encode failed"
+	end
+	memoryConfigs[name] = encoded
+	selectedConfig = name
+	if canWriteFiles() then
+		ensureConfigFolder()
+		local ok, err = pcall(writefile, configPath(name), encoded)
+		if not ok then
+			refreshConfigList()
+			return false, "writefile failed: " .. tostring(err)
+		end
+	end
+	refreshConfigList()
+	return true
+end
+
+local function deleteConfig(name)
+	name = sanitize(name)
+	if name == "" then return false, "No config selected" end
+	memoryConfigs[name] = nil
+	if selectedConfig == name then selectedConfig = nil end
+	if autoLoadName == name then
+		autoLoadName = nil
+		if canWriteFiles() then
+			ensureConfigFolder()
+			pcall(writefile, AUTOLOAD_FILE, "")
+		end
+	end
+	if canDeleteFiles() and type(delfile) == "function" then
+		pcall(delfile, configPath(name))
+	end
+	refreshConfigList()
+	return true
+end
+
+local function setAutoLoad(name)
+	name = sanitize(name)
+	if name == "" then return false, "No config selected" end
+	autoLoadName = name
+	if canWriteFiles() then
+		ensureConfigFolder()
+		local ok, err = pcall(writefile, AUTOLOAD_FILE, name)
+		if not ok then
+			refreshConfigList()
+			return false, "Failed to save autoload: " .. tostring(err)
+		end
+	end
+	refreshConfigList()
+	return true
+end
+
+local function clearAutoLoad()
+	autoLoadName = nil
+	if canWriteFiles() then
+		ensureConfigFolder()
+		pcall(writefile, AUTOLOAD_FILE, "")
+	end
+	refreshConfigList()
+	return true
+end
+
+loadConfig = function(name)
+	name = sanitize(name)
+	if name == "" then return false end
+	local encoded = memoryConfigs[name]
+	if (not encoded) and canReadFiles() then
+		local ok, content = pcall(readfile, configPath(name))
+		if ok and type(content) == "string" and content ~= "" then
+			encoded = content
+		end
+	end
+	if not encoded then
+		setStatus("Config not found: " .. name)
+		return false
+	end
+	local ok, data = pcall(function() return HttpService:JSONDecode(encoded) end)
+	if not ok or type(data) ~= "table" then
+		setStatus("Config decode failed: " .. name)
+		return false
+	end
+	Vertical = clampNumber(data.v, 0, 10, 10)
+	Horizontal = clampNumber(data.h, 0, 10, 10)
+	if startupLoading then
+		EngineEnabled = false
+	else
+		EngineEnabled = data.eng == true or data.on == true
+	end
+	if type(data.mk) == "string" and data.mk ~= "" then
+		menuKeyName = data.mk
+		bindKeyActions()
+	end
+	local savedNoRecoil = data.nr
+	if savedNoRecoil == nil then savedNoRecoil = data.on == true end
+	if startupLoading then
+		NoRecoil = false
+	else
+		NoRecoil = savedNoRecoil == true
+	end
+	syncCancelBinding()
+	if NoRecoil then pcall(scanAll) end
+	selectedConfig = name
+	refresh()
+	refreshConfigList()
+	return true
+end
+
+clearList = function()
+	for _, connection in ipairs(listConnections) do
+		if connection.Connected then connection:Disconnect() end
+	end
+	for i = #listConnections, 1, -1 do listConnections[i] = nil end
+	if not listContainer then return end
+	for _, object in ipairs(listContainer:GetChildren()) do object:Destroy() end
+end
+
+refreshConfigList = function()
+	clearList()
+	local names = {}
+	if canListFiles() then
+		ensureConfigFolder()
+		pcall(function()
+			local files = listfiles(CONFIG_FOLDER)
+			for _, file in ipairs(files) do
+				local normalized = tostring(file):gsub("\\", "/")
+				local name = normalized:match("([^/]+)%.json$")
+				if name then names[sanitize(name)] = true end
+			end
+		end)
+	end
+	for name in pairs(memoryConfigs) do
+		local clean = sanitize(name)
+		if clean ~= "" then names[clean] = true end
+	end
+	local sorted = {}
+	for name in pairs(names) do sorted[#sorted + 1] = name end
+	table.sort(sorted)
+	if selectedLabel then selectedLabel.Text = "Selected: " .. (selectedConfig or "none") end
+	if autoLabel then autoLabel.Text = "Auto load: " .. (autoLoadName or "none") end
+	if autoButton then
+		autoButton.Text = selectedConfig and autoLoadName == selectedConfig and "AUTO LOAD ON" or "SET AUTO LOAD"
+	end
+	if not listContainer or not listFrame then return end
+	if #sorted == 0 then
+		listContainer.Size = UDim2.new(1, 0, 0, 130)
+		listFrame.CanvasSize = UDim2.new(0, 0, 0, 130)
+		make("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 26),
+			Position = UDim2.new(0, 0, 0, 0),
+			BackgroundTransparency = 1,
+			Text = "No saved configs",
+			TextColor3 = Color3.fromRGB(170, 170, 170),
+			Font = Enum.Font.SourceSans,
+			TextSize = 12,
+		}, listContainer)
+		return
+	end
+	listContainer.Size = UDim2.new(1, 0, 0, #sorted * 32)
+	listFrame.CanvasSize = UDim2.new(0, 0, 0, math.max(130, #sorted * 32))
+	for index, name in ipairs(sorted) do
+		local displayName = name .. (autoLoadName == name and "  [AUTO]" or "")
+		local row = make("TextButton", {
+			Size = UDim2.new(1, -4, 0, 28),
+			Position = UDim2.new(0, 2, 0, (index - 1) * 32),
+			BackgroundColor3 = selectedConfig == name and Color3.fromRGB(70, 70, 70) or Color3.fromRGB(45, 45, 45),
+			BorderColor3 = Color3.fromRGB(100, 100, 100),
+			BorderSizePixel = 1,
+			Text = displayName,
+			TextColor3 = Color3.new(1, 1, 1),
+			Font = Enum.Font.SourceSansBold,
+			TextSize = 11,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		}, listContainer)
+		listConnections[#listConnections + 1] = row.MouseButton1Click:Connect(function()
+			selectedConfig = name
+			if nameBox then nameBox.Text = name end
+			loadConfig(name)
+		end)
+	end
+end
+
+refresh = function()
+	if toggleButton then
+		toggleButton.Text = "ENGINE: " .. (EngineEnabled and "ON" or "OFF")
+		toggleButton.BackgroundColor3 = EngineEnabled and Color3.fromRGB(60, 90, 60) or Color3.fromRGB(45, 45, 45)
+	end
+	if noRecoilButton then
+		noRecoilButton.Text = "NO RECOIL: " .. (NoRecoil and "ON" or "OFF")
+		noRecoilButton.BackgroundColor3 = NoRecoil and Color3.fromRGB(90, 50, 90) or Color3.fromRGB(45, 45, 45)
+	end
+	updateStatus()
+	if menuKeyButton and not listeningForMenuKey then
+		if isMobile then
+			menuKeyButton.Text = "MENU: TAP THE AL BUTTON"
+		else
+			menuKeyButton.Text = "MENU KEY: " .. formatKeyName(menuKeyName)
+		end
+		menuKeyButton.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+	end
+	for _, update in ipairs(updates) do pcall(update) end
+end
+
+
+-- Config buttons
+track(saveButton.MouseButton1Click:Connect(function()
+	local name = sanitize(nameBox and nameBox.Text or "")
+	if name == "" then name = sanitize(selectedConfig or "") end
+	local ok, err = saveConfig(name)
+	if ok then
+		if nameBox then nameBox.Text = name end
+		setStatus("Saved config: " .. name)
+	else
+		setStatus(err or "Save failed")
+	end
+end))
+
+track(deleteButton.MouseButton1Click:Connect(function()
+	local name = sanitize(selectedConfig or (nameBox and nameBox.Text) or "")
+	local ok, err = deleteConfig(name)
+	if ok then
+		setStatus("Deleted config: " .. name)
+	else
+		setStatus(err or "Delete failed")
+	end
+end))
+
+track(autoButton.MouseButton1Click:Connect(function()
+	local name = sanitize(selectedConfig or (nameBox and nameBox.Text) or "")
+	local ok, err = setAutoLoad(name)
+	if ok then
+		setStatus("Auto load set: " .. name)
+	else
+		setStatus(err or "Auto load failed")
+	end
+end))
+
+track(clearAutoButton.MouseButton1Click:Connect(function()
+	clearAutoLoad()
+	setStatus("Auto load cleared")
+end))
+
+track(refreshButton.MouseButton1Click:Connect(function()
+	refreshConfigList()
+	setStatus("Config list refreshed")
+end))
+
+track(loadButton.MouseButton1Click:Connect(function()
+	local name = sanitize(selectedConfig or (nameBox and nameBox.Text) or "")
+	local ok = loadConfig(name)
+	if ok then
+		setStatus("Loaded config: " .. name)
+	end
+end))
+
+-- auto-load on startup
+if canReadFiles() then
+	pcall(function()
+		local ok, content = pcall(readfile, AUTOLOAD_FILE)
+		if ok and type(content) == "string" and content ~= "" then
+			autoLoadName = sanitize(content)
+		end
+	end)
+end
+
+if autoLoadName and autoLoadName ~= "" then
+	selectedConfig = autoLoadName
+	loadConfig(autoLoadName)
+end
+
+startupLoading = false
+
+refresh()
+refreshConfigList()
+showTab(1)
+setMinimized(false)
+setupCharacter(LocalPlayer.Character)
+
+-- Mobile: hide the main panel and show a draggable "AL" circle on the
+-- right side of the screen. Tapping it opens/closes the full panel.
+if isMobile then
+	screenGui.Enabled = false
+
+	local viewport = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize)
+		or Vector2.new(800, 600)
+	local scale = math.clamp(
+		math.min((viewport.X - 28) / 360, (viewport.Y - 28) / 560),
+		0.62,
+		1
+	)
+	local uiScale = make("UIScale", { Scale = scale }, frame)
+	frame.AnchorPoint = Vector2.new(0.5, 0.5)
+	frame.Position = UDim2.new(0.5, 0, 0.5, 0)
+
+	local function fitFrame()
+		local camera = workspace.CurrentCamera
+		local size = (camera and camera.ViewportSize) or viewport
+		uiScale.Scale = math.clamp(
+			math.min((size.X - 28) / 360, (size.Y - 28) / 560),
+			0.62,
+			1
+		)
+	end
+
+	mobileGui = make("ScreenGui", {
+		Name = "ModRecoil_Mobile",
+		ResetOnSpawn = false,
+		DisplayOrder = 100,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Global,
+	}, guiParent)
+
+	local alSize = 58
+	local alButton = make("TextButton", {
+		Name = "ALButton",
+		Size = UDim2.fromOffset(alSize, alSize),
+		Position = UDim2.fromOffset(
+			math.max(12, viewport.X - alSize - 18),
+			math.max(12, viewport.Y * 0.55 - alSize * 0.5)
+		),
+		BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+		BorderColor3 = Color3.fromRGB(255, 255, 255),
+		BorderSizePixel = 1,
+		Text = "AL",
+		TextColor3 = Color3.fromRGB(255, 255, 255),
+		Font = Enum.Font.SourceSansBold,
+		TextSize = 20,
+		AutoButtonColor = false,
+		ZIndex = 200,
+	}, mobileGui)
+
+	make("UICorner", {
+		CornerRadius = UDim.new(0.5, 0),
+	}, alButton)
+
+	local alDragging = false
+	local alMoved = false
+	local alDragStart = nil
+	local alStartPos = nil
+	local alTouchInput = nil
+
+	local function clampAlButton(x, y)
+		local camera = workspace.CurrentCamera
+		local size = (camera and camera.ViewportSize) or viewport
+		local maxX = math.max(6, size.X - alSize - 6)
+		local maxY = math.max(6, size.Y - alSize - 6)
+		alButton.Position = UDim2.fromOffset(
+			math.clamp(x, 6, maxX),
+			math.clamp(y, 6, maxY)
+		)
+	end
+
+	track(alButton.InputBegan:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.Touch
+			and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+			return
+		end
+		alDragging = true
+		alMoved = false
+		alDragStart = input.Position
+		alTouchInput = input.UserInputType == Enum.UserInputType.Touch and input or nil
+		alStartPos = Vector2.new(
+			alButton.Position.X.Offset,
+			alButton.Position.Y.Offset
+		)
+	end))
+
+	track(UserInputService.InputChanged:Connect(function(input)
+		if not alDragging then return end
+		if alTouchInput and input ~= alTouchInput then return end
+		if input.UserInputType ~= Enum.UserInputType.Touch
+			and input.UserInputType ~= Enum.UserInputType.MouseMovement then
+			return
+		end
+
+		local delta = input.Position - alDragStart
+		if math.abs(delta.X) > 6 or math.abs(delta.Y) > 6 then
+			alMoved = true
+		end
+		clampAlButton(alStartPos.X + delta.X, alStartPos.Y + delta.Y)
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.Touch
+			and input.UserInputType ~= Enum.UserInputType.MouseButton1 then
+			return
+		end
+		if not alDragging then return end
+		if alTouchInput and input ~= alTouchInput then return end
+		alDragging = false
+		alTouchInput = nil
+		if not alMoved and input.UserInputState ~= Enum.UserInputState.Cancel then
+			toggleMenu()
+		end
+	end))
+
+	if workspace.CurrentCamera then
+		track(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+			fitFrame()
+			clampAlButton(
+				alButton.Position.X.Offset,
+				alButton.Position.Y.Offset
+			)
+		end))
+	end
+end
+-- dragging (left/top area is draggable in both normal and minimized UI)
+local dragging = false
+local dragStart, frameStart
+
+local function beginDrag(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		frameStart = frame.Position
+	end
+end
+
+track(dragHandle.InputBegan:Connect(beginDrag))
+track(title.InputBegan:Connect(beginDrag))
+track(minimizeHitbox.InputBegan:Connect(beginDrag))
+
+track(UserInputService.InputChanged:Connect(function(input)
+	if not dragging then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseMovement
+		and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	local delta = input.Position - dragStart
+	frame.Position = UDim2.new(
+		frameStart.X.Scale, frameStart.X.Offset + delta.X,
+		frameStart.Y.Scale, frameStart.Y.Offset + delta.Y
+	)
+end))
+
+track(UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end))
+
+local function isTyping()
+	local focused = nil
+	pcall(function()
+		focused = UserInputService:GetFocusedTextBox()
+	end)
+	return typeof(focused) == "Instance" and focused:IsA("TextBox")
+end
+
+-- keybinds
+track(UserInputService.InputBegan:Connect(function(input)
+	local typing = isTyping()
+
+	-- Fallback: some executors don't fire GuiButton click events reliably.
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		local pos = input.Position
+		local function inGui(obj)
+			if not obj or not obj.Visible then return false end
+			local ok, absPos, absSize = pcall(function()
+				return obj.AbsolutePosition, obj.AbsoluteSize
+			end)
+			if not ok or not absPos or not absSize then return false end
+			return pos.X >= absPos.X and pos.X <= (absPos.X + absSize.X)
+				and pos.Y >= absPos.Y and pos.Y <= (absPos.Y + absSize.Y)
+		end
+		if inGui(minimizeButton) then
+			minimizeClick()
+			return
+		end
+		if inGui(closeButtonRef) then
+			closeMenuClick()
+			return
+		end
+		-- Invisible-minimize restore hitbox.
+		if minimized and invisibleMinimize and inGui(minimizeHitbox) then
+			minimizeClick()
+			return
+		end
+	end
+
+	if isMobile and input.UserInputType == Enum.UserInputType.Touch then
+		mobileLook.touches[input] = true
+		if not input.GameProcessed then
+			mobileLook.touch = input
+			mobileLook.dx = 0
+			mobileLook.dy = 0
+		end
+	end
+
+	if listeningForMenuKey then
+		return
+	end
+
+	local keyCode = input.KeyCode
+	local keyName = (keyCode and keyCode.Name) or ""
+
+	-- Hardcoded global keys first.
+	if keyCode == Enum.KeyCode.RightShift or keyName == "RightShift" then
+		if not typing then toggleMenu() end
+		return
+	end
+
+	if keyCode == Enum.KeyCode.Z or keyName == "Z" then
+		if not typing then requestUnload() end
+		return
+	end
+
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		if not MouseFree and not input.GameProcessed and not typing then
+			Firing = true
+		end
+		return
+	end
+
+	if keyName ~= "" and (keyName == menuKeyName or keyName == fallbackMenuKeyName) then
+		if not typing then toggleMenu() end
+		return
+	end
+
+	if keyName == "X" then
+		if typing then return end
+		MouseFree = not MouseFree
+		if MouseFree then
+			freeMouse()
+			if cursorGui then cursorGui.Enabled = true end
+		else
+			lockMouse()
+			if cursorGui then cursorGui.Enabled = false end
+		end
+	end
+end))
+
+track(UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 then
+		Firing = false
+		lastFireEnd = os.clock()
+	end
+end))
+
+if isMobile then
+	track(UserInputService.InputChanged:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.Touch then return end
+		if input ~= mobileLook.touch then return end
+		mobileLook.dx = mobileLook.dx + input.Delta.X
+		mobileLook.dy = mobileLook.dy + input.Delta.Y
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType ~= Enum.UserInputType.Touch then return end
+		mobileLook.touches[input] = nil
+		if input == mobileLook.touch then
+			mobileLook.touch = nil
+		end
+	end))
+end
+
+-- High-priority ContextActionService bindings; see bindKeyActions() above.
+bindKeyActions()
+
+-- Extra fallback: some executors don't fire InputBegan for RightShift/Z.
+track(UserInputService.InputEnded:Connect(function(input)
+	if isTyping() or listeningForMenuKey then return end
+	local keyCode = input.KeyCode
+	local keyName = (keyCode and keyCode.Name) or ""
+	if keyCode == Enum.KeyCode.RightShift or keyName == "RightShift" then
+		toggleMenu()
+	elseif keyCode == Enum.KeyCode.Z or keyName == "Z" then
+		requestUnload()
+	end
+end))
+
+-- Legacy mouse.KeyDown fallback (helps on some executors).
+pcall(function()
+	local mouse = LocalPlayer:GetMouse()
+	if mouse and mouse.KeyDown then
+		track(mouse.KeyDown:Connect(function(key)
+			if isTyping() or listeningForMenuKey then return end
+			local k = tostring(key or ""):lower()
+			if k == "z" then
+				requestUnload()
+			end
+		end))
+	end
+end)
+
+-- mouse enforcement
+for _, signal in ipairs({RunService.RenderStepped, RunService.Stepped, RunService.Heartbeat}) do
+	track(signal:Connect(function()
+		if MouseFree then
+			freeMouse()
+			if cursorGui then cursorGui.Enabled = true end
+		end
+	end))
+end
+
+-- no recoil auto scan + respawn/equip upkeep
+local rightShiftDown = false
+local zDown = false
+track(RunService.RenderStepped:Connect(function()
+	if MouseFree and cursorGui then
+		local mouseLocation = UserInputService:GetMouseLocation()
+		cursorDot.Position = UDim2.new(0, mouseLocation.X, 0, mouseLocation.Y)
+	end
+
+	-- Polling fallback for executors where key events are unreliable.
+	local typing = isTyping()
+	if not listeningForMenuKey and not typing then
+		local rsDown = false
+		local zNowDown = false
+		pcall(function() rsDown = UserInputService:IsKeyDown(Enum.KeyCode.RightShift) end)
+		pcall(function() zNowDown = UserInputService:IsKeyDown(Enum.KeyCode.Z) end)
+		pcall(function()
+			for _, key in ipairs(UserInputService:GetKeysPressed()) do
+				local code = key.KeyCode
+				local name = (code and code.Name) or ""
+				if code == Enum.KeyCode.RightShift or name == "RightShift" then
+					rsDown = true
+				elseif code == Enum.KeyCode.Z or name == "Z" then
+					zNowDown = true
+				end
+			end
+		end)
+		if rsDown and not rightShiftDown then toggleMenu() end
+		rightShiftDown = rsDown
+		if zNowDown and not zDown then
+			requestUnload()
+			return
+		end
+		zDown = zNowDown
+	else
+		rightShiftDown = false
+		zDown = false
+	end
+
+	if LocalPlayer.Character ~= currentCharacter then
+		setupCharacter(LocalPlayer.Character)
+	end
+
+	local equipNow = os.clock()
+	if equipNow < equipRetryUntil and equipNow - lastEquipRetry > 0.2 then
+		lastEquipRetry = equipNow
+		if tryEquipPreferredTool() then equipRetryUntil = 0 end
+	end
+	rememberTool(getActualEquippedTool())
+
+	if NoRecoil then
+		local tool = getEquippedRecoilTool()
+		if tool ~= lastRecoilTool then
+			pcall(scanAll)
+			return
+		end
+
+		local now = os.clock()
+		if now - lastLightScan > 0.5 then
+			lastLightScan = now
+			pcall(lightScan)
+		end
+
+		return
+	end
+end))
